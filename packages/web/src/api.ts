@@ -79,15 +79,15 @@ async function ownOrganizer(db: Db | Tx, owner: User, id: unknown) {
     return box;
 }
 
-/** The users whose view someone may switch to: their own first, then those who trust them. */
-async function viewsFor(db: Db, viewer: User): Promise<string[]> {
+/** The views someone may switch to: their own first, then those of people who trust them. */
+async function viewsFor(db: Db, viewer: User): Promise<{ name: string; write: boolean }[]> {
     const givers = await db
-        .select({ name: user.name })
+        .select({ name: user.name, level: trust.level })
         .from(trust)
         .innerJoin(user, eq(user.id, trust.giverId))
         .where(eq(trust.trustedId, viewer.id))
         .orderBy(asc(user.name));
-    return [viewer.name, ...givers.map((row) => row.name)];
+    return [{ name: viewer.name, write: true }, ...givers.map((row) => ({ name: row.name, write: row.level === 'write' }))];
 }
 
 async function body(c: Context): Promise<Record<string, unknown>> {
@@ -98,7 +98,12 @@ async function body(c: Context): Promise<Record<string, unknown>> {
 
 export function api(db: Db) {
     /** user is whose medications are shown and changed; actor is the one logged in, who records it. */
-    const app = new Hono<{ Variables: { user: User; actor: User; passkeyId: number } }>();
+    const app = new Hono<{ Variables: { user: User; actor: User; canWrite: boolean; passkeyId: number } }>();
+
+    /** Refuse a write in a view the one logged in may only see. */
+    const requireWrite = (c: Context) => {
+        if (!c.get('canWrite')) throw new InputError(`You may only see ${c.get('user').name}'s medications`);
+    };
 
     app.onError((error, c) => {
         if (error instanceof InputError || error instanceof AuthError) return c.json({ error: error.message }, 400);
@@ -148,16 +153,19 @@ export function api(db: Db) {
         if (login.state !== 'approved') return c.json({ error: 'Not logged in' }, 401);
         const as = c.req.header('x-med-as');
         let owner = login.user;
+        let canWrite = true;
         if (as !== undefined && as !== '' && as !== login.user.name) {
             const [giver] = await db
-                .select({ user })
+                .select({ user, level: trust.level })
                 .from(trust)
                 .innerJoin(user, eq(user.id, trust.giverId))
                 .where(and(eq(trust.trustedId, login.user.id), eq(user.name, as)));
             if (!giver) return c.json({ error: `You don't have ${as}'s trust` }, 403);
             owner = giver.user;
+            canWrite = giver.level === 'write';
         }
         c.set('user', owner);
+        c.set('canWrite', canWrite);
         c.set('actor', login.user);
         c.set('passkeyId', login.passkey.id);
         await next();
@@ -177,6 +185,7 @@ export function api(db: Db) {
     });
 
     app.post('/refill', async (c) => {
+        requireWrite(c);
         const owner = c.get('user');
         const input = await body(c);
         const date = today();
@@ -217,6 +226,7 @@ export function api(db: Db) {
     });
 
     app.post('/pickup', async (c) => {
+        requireWrite(c);
         const owner = c.get('user');
         const input = await body(c);
         await db.transaction(async (tx) => {
@@ -232,6 +242,7 @@ export function api(db: Db) {
     });
 
     app.post('/renew', async (c) => {
+        requireWrite(c);
         const owner = c.get('user');
         const input = await body(c);
         await db.transaction(async (tx) => {
@@ -256,6 +267,7 @@ export function api(db: Db) {
         const result = await db.transaction(async (tx) => {
             const med = await ownMedication(tx, owner, input.medicationId);
             const organizerId = tier === 1 ? (await ownOrganizer(tx, owner, input.organizerId)).id : undefined;
+            if (input.preview !== true) requireWrite(c);
             if (input.preview === true) {
                 const calculated = await calculatedStock(tx, owner, med, tier, organizerId, date);
                 return { calculated: calculated / 100 };

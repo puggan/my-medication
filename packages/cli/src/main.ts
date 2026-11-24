@@ -63,9 +63,10 @@ const USAGE = `Usage:
       Users whose medications are tracked; a new one needs an organizer before medications.
 
   med trust list
-  med trust add <giver> <trusted>
+  med trust add <giver> <trusted> [--level write|read]
   med trust remove <giver> <trusted>
-      <trusted> may see <giver>'s medications and act for them, switching to their view on the web.
+      <trusted> may switch to <giver>'s view on the web: --level write (default) to see and act
+      for them, read to see only. Adding it again changes the level.
 
   med organizer list
   med organizer add <name> --containers <n> [--container-days 7]
@@ -173,6 +174,7 @@ const { positionals, values } = parseArgs({
         tablets: { type: 'string' },
         packages: { type: 'string', default: '1' },
         drop: { type: 'boolean', default: false },
+        level: { type: 'string', default: 'write' },
         product: { type: 'string' },
         'before-tracking': { type: 'boolean', default: false },
         'dry-run': { type: 'boolean', default: false },
@@ -354,13 +356,19 @@ async function runUserAdd(db: Db, [name]: string[]): Promise<number> {
 async function runTrustList(db: Db): Promise<number> {
     const rows = await listTrust(db);
     if (rows.length === 0) console.log('No trust given');
-    for (const row of rows) console.log(`${row.trusted} may see and act for ${row.giver}  (since ${row.since})`);
+    for (const row of rows) {
+        const may = row.level === 'write' ? 'may see and act for' : 'may see (only)';
+        console.log(`${row.trusted} ${may} ${row.giver}  (since ${row.since})`);
+    }
     return 0;
 }
 
 async function runTrustAdd(db: Db, [from, to]: string[]): Promise<number> {
-    await inTransaction(db, dryRun, async (tx) => addTrust(tx, await findUser(tx, from), await findUser(tx, to)));
-    console.log(`${mark} ${to} may now see and act for ${from}`);
+    const level = values.level;
+    if (level !== 'read' && level !== 'write') throw new Error('--level is write or read');
+    const done = await inTransaction(db, dryRun, async (tx) => addTrust(tx, await findUser(tx, from), await findUser(tx, to), level));
+    const may = level === 'write' ? 'see and act for' : 'see (only)';
+    console.log(`${mark} ${to} may ${done === 'changed' ? 'now ' : ''}${may} ${from}`);
     return 0;
 }
 

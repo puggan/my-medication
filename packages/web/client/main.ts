@@ -7,11 +7,17 @@ const dialog = document.getElementById('dialog') as HTMLDialogElement;
 type Me =
     | { state: 'anonymous' }
     | { state: 'pending'; username: string; pairingCode: string }
-    | { state: 'approved'; username: string; views: string[] };
+    | { state: 'approved'; username: string; views: View[] };
+
+/** Someone's medications one may switch to; write when one may act for them too, not only see. */
+interface View {
+    name: string;
+    write: boolean;
+}
 
 /** The one logged in, and whose views they may switch to: their own first, then those who trust them. */
 let loginUser: string | undefined;
-let views: string[] = [];
+let views: View[] = [];
 /** Whose medications are shown, sent as X-Med-As; remembered per browser. */
 let view: string | undefined;
 
@@ -184,7 +190,7 @@ function offerPending(username: string, today: string): void {
     });
     send.addEventListener('click', async () => {
         // Sent from the view it was made in, if that view is still allowed
-        if (pending.as !== undefined && pending.as !== view && views.includes(pending.as)) {
+        if (pending.as !== undefined && pending.as !== view && views.some((v) => v.name === pending.as)) {
             setView(pending.as);
             await renderOverview();
         }
@@ -216,7 +222,7 @@ async function refresh(): Promise<void> {
             loginUser = me.username;
             views = me.views;
             const remembered = savedView();
-            view = remembered !== undefined && views.includes(remembered) ? remembered : me.username;
+            view = remembered !== undefined && views.some((v) => v.name === remembered) ? remembered : me.username;
             await renderOverview();
             offerPending(me.username, current!.today);
         }
@@ -342,13 +348,24 @@ function viewSwitch(shown: string): HTMLElement {
     const select = h(
         'select',
         { 'aria-label': 'Whose medications' },
-        ...views.map((name) => h('option', { value: name, selected: name === shown }, name === loginUser ? `${name} (me)` : name)),
+        ...views.map((v) =>
+            h(
+                'option',
+                { value: v.name, selected: v.name === shown },
+                v.name === loginUser ? `${v.name} (me)` : v.write ? v.name : `${v.name} (view only)`,
+            ),
+        ),
     );
     select.addEventListener('change', async () => {
         setView(select.value);
         await renderOverview();
     });
     return select;
+}
+
+/** Whether the view shown may be acted on, not only seen. */
+function canWrite(): boolean {
+    return views.find((v) => v.name === current?.user)?.write ?? true;
 }
 
 async function renderOverview(): Promise<void> {
@@ -365,6 +382,7 @@ async function renderOverview(): Promise<void> {
                 views.length > 1
                     ? viewSwitch(data.user)
                     : h('span', { className: 'muted' }, `${data.user} · ${data.today}`),
+                !canWrite() && h('span', { className: 'badge' }, 'view only'),
                 h('button', { onclick: feedDialog as EventListener }, 'Calendar feed'),
                 h('button', { onclick: logout as EventListener }, 'Log out'),
             ),
@@ -501,6 +519,12 @@ function tooEarlyReason(event: OverviewEvent): string {
 }
 
 function eventButton(event: OverviewEvent, today: string): HTMLElement {
+    const button = eventButtonFor(event, today);
+    if (!canWrite()) button.setAttribute('disabled', '');
+    return button;
+}
+
+function eventButtonFor(event: OverviewEvent, today: string): HTMLElement {
     switch (event.action) {
         case 'refill':
             // Possible once a container is free, which can be well before it is due
@@ -936,7 +960,7 @@ function showFeed(url: string): void {
 
 function medicationMenu(med: OverviewMedication): void {
     const action = (label: string, open: (m: OverviewMedication) => void) =>
-        h('button', { onclick: (() => open(med)) as EventListener }, label);
+        h('button', { disabled: !canWrite(), onclick: (() => open(med)) as EventListener }, label);
     openDialog(
         med.name,
         h(

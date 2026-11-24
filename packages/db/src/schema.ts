@@ -120,9 +120,12 @@ export const medication = mysqlTable(
     ],
 );
 
+export const trustLevels = ['read', 'write'] as const;
+export type TrustLevel = (typeof trustLevels)[number];
+
 /**
- * giverId lets trustedId see their medications and act for them: switch to their view on the web,
- * and record pickups, refills and the rest, which are stored as done by trustedId.
+ * giverId lets trustedId switch to their view on the web: level read to see their medications,
+ * write also to act for them, recording pickups, refills and the rest as done by trustedId.
  */
 export const trust = mysqlTable(
     'trust',
@@ -130,6 +133,7 @@ export const trust = mysqlTable(
         id: int({ unsigned: true }).autoincrement().primaryKey(),
         giverId: int({ unsigned: true }).notNull(),
         trustedId: int({ unsigned: true }).notNull(),
+        level: mysqlEnum(trustLevels).notNull().default('write'),
         createdAt: createdAt(),
     },
     (t) => [

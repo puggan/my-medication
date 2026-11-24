@@ -1,0 +1,1 @@
+ALTER TABLE `trust` ADD `level` enum('read','write') DEFAULT 'write' NOT NULL;
