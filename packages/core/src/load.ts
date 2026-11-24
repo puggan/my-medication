@@ -22,6 +22,9 @@ export async function loadPlanInput(db: Db | Tx, owner: User, today = swedishTod
             name: med.name,
             packageSize: med.packageSize,
             openSize: med.openSize,
+            unit: med.unit,
+            usage: med.usage,
+            storage: med.storage,
             doses: doses
                 .filter((d) => d.medicationId === med.id)
                 .map((d) => ({ organizerId: d.organizerId, startDate: d.startDate, perDay: fromDecimal(d.perDay) })),

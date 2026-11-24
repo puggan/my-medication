@@ -14,7 +14,8 @@ export function overview(input: PlanInput, userName: string): Overview {
     const { statuses, events } = plan(input);
     const until = addDays(input.today, LIST_DAYS);
     const listed: OverviewEvent[] = [];
-    const refills = new Map<number, Extract<OverviewEvent, { action: 'refill' }>>();
+    // Keyed by organizer, or by organizer and medication for an open one, as each package is opened on its own
+    const refills = new Map<string, Extract<OverviewEvent, { action: 'refill' }>>();
 
     for (const event of listedEvents(events, input.today, LIST_DAYS)) {
         if (event.action === 'refill') {
@@ -23,10 +24,12 @@ export function overview(input: PlanInput, userName: string): Overview {
             for (const [organizerId, amount] of event.refill!) {
                 const box = input.organizers.find((o) => o.id === organizerId)!;
                 const due = event.due!.get(organizerId)!;
-                const row = refills.get(organizerId) ?? {
+                const key = box.kind === 'open' ? `${organizerId}:${event.medicationId}` : String(organizerId);
+                const row = refills.get(key) ?? {
                     action: 'refill' as const,
                     organizerId,
                     organizerName: box.name,
+                    kind: box.kind,
                     actionDate: due,
                     availableFrom: event.availableFrom!,
                     runsOut: addDays(due, 1),
@@ -41,7 +44,7 @@ export function overview(input: PlanInput, userName: string): Overview {
                 const medication = input.medications.find((m) => m.id === event.medicationId)!;
                 const now = event.availableFrom! <= input.today ? refillAmount(input, medication, organizerId, input.today) : amount;
                 row.items.push({ medicationId: event.medicationId, name: event.medicationName, tablets: tablets(now) });
-                refills.set(organizerId, row);
+                refills.set(key, row);
             }
         } else {
             listed.push({
@@ -89,7 +92,11 @@ export function overview(input: PlanInput, userName: string): Overview {
             nextReorder: events.find((e) => e.medicationId === medication.id && e.action === 'contact-doctor')?.actionDate,
             id: medication.id,
             name: medication.name,
+            unit: medication.unit,
             packageSize: medication.packageSize,
+            openSize: medication.openSize,
+            usage: medication.usage,
+            storage: medication.storage,
             doses: Object.fromEntries([...doses].filter(([, n]) => n > 0).map(([id, n]) => [id, tablets(n)])),
             tier1: Object.fromEntries([...stock.tier1].map(([id, n]) => [id, tablets(n)])),
             tier2: tablets(stock.tier2),

@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import {
     calculatedStock,
@@ -13,7 +13,7 @@ import {
     refillAmount,
     today,
 } from '@med/core';
-import { medication, organizer, type Db, type Tx, type User } from '@med/db';
+import { medication, organizer, trust, user, type Db, type Tx, type User } from '@med/db';
 import {
     AuthError,
     currentLogin,
@@ -79,6 +79,17 @@ async function ownOrganizer(db: Db | Tx, owner: User, id: unknown) {
     return box;
 }
 
+/** The users whose view someone may switch to: their own first, then those who trust them. */
+async function viewsFor(db: Db, viewer: User): Promise<string[]> {
+    const givers = await db
+        .select({ name: user.name })
+        .from(trust)
+        .innerJoin(user, eq(user.id, trust.giverId))
+        .where(eq(trust.trustedId, viewer.id))
+        .orderBy(asc(user.name));
+    return [viewer.name, ...givers.map((row) => row.name)];
+}
+
 async function body(c: Context): Promise<Record<string, unknown>> {
     const value: unknown = await c.req.json().catch(() => undefined);
     if (typeof value !== 'object' || value === null) throw new InputError('Expected a JSON object');
@@ -86,7 +97,8 @@ async function body(c: Context): Promise<Record<string, unknown>> {
 }
 
 export function api(db: Db) {
-    const app = new Hono<{ Variables: { user: User; passkeyId: number } }>();
+    /** user is whose medications are shown and changed; actor is the one logged in, who records it. */
+    const app = new Hono<{ Variables: { user: User; actor: User; passkeyId: number } }>();
 
     app.onError((error, c) => {
         if (error instanceof InputError || error instanceof AuthError) return c.json({ error: error.message }, 400);
@@ -100,7 +112,7 @@ export function api(db: Db) {
         if (login.state === 'pending') {
             return c.json({ state: 'pending', username: login.passkey.requestedName, pairingCode: login.passkey.pairingCode });
         }
-        return c.json({ state: 'approved', username: login.user.name });
+        return c.json({ state: 'approved', username: login.user.name, views: await viewsFor(db, login.user) });
     });
 
     app.post('/login/options', async (c) => {
@@ -129,11 +141,24 @@ export function api(db: Db) {
         return c.json({ ok: true });
     });
 
-    // Everything below needs an approved passkey
+    // Everything below needs an approved passkey. The X-Med-As header picks whose view it is: the
+    // user's own, or that of someone who trusts them
     app.use('*', async (c, next) => {
         const login = await currentLogin(db, c);
         if (login.state !== 'approved') return c.json({ error: 'Not logged in' }, 401);
-        c.set('user', login.user);
+        const as = c.req.header('x-med-as');
+        let owner = login.user;
+        if (as !== undefined && as !== '' && as !== login.user.name) {
+            const [giver] = await db
+                .select({ user })
+                .from(trust)
+                .innerJoin(user, eq(user.id, trust.giverId))
+                .where(and(eq(trust.trustedId, login.user.id), eq(user.name, as)));
+            if (!giver) return c.json({ error: `You don't have ${as}'s trust` }, 403);
+            owner = giver.user;
+        }
+        c.set('user', owner);
+        c.set('actor', login.user);
         c.set('passkeyId', login.passkey.id);
         await next();
     });
@@ -157,9 +182,15 @@ export function api(db: Db) {
         const date = today();
         const count = await db.transaction(async (tx) => {
             const box = await ownOrganizer(tx, owner, input.organizerId);
+            // An open organizer is refilled one medication at a time: opening one of its packages
+            const only = box.kind === 'open' ? (await ownMedication(tx, owner, input.medicationId)).id : undefined;
             const planInput = await loadPlanInput(tx, owner, date);
             const due = plan(planInput).events.filter(
-                (event) => event.action === 'refill' && event.availableFrom! <= date && event.refill!.has(box.id),
+                (event) =>
+                    event.action === 'refill' &&
+                    event.availableFrom! <= date &&
+                    event.refill!.has(box.id) &&
+                    (only === undefined || event.medicationId === only),
             );
             if (due.length === 0) throw new InputError(`The ${box.name} organizer is full`);
             // By days when asked, every medication up to the same day; otherwise up to full
@@ -177,7 +208,7 @@ export function api(db: Db) {
                         ? refillAmount(planInput, planned, box.id, date)
                         : (fill.amounts.get(med.id)?.[days - 1] ?? 0);
                 if (amount <= 0) continue;
-                await recordRefill(tx, owner, med, { amounts: new Map([[box.id, amount]]), date });
+                await recordRefill(tx, c.get('actor'), med, { amounts: new Map([[box.id, amount]]), date });
                 refilled++;
             }
             return refilled;
@@ -190,7 +221,7 @@ export function api(db: Db) {
         const input = await body(c);
         await db.transaction(async (tx) => {
             const med = await ownMedication(tx, owner, input.medicationId);
-            await recordPickup(tx, owner, med, {
+            await recordPickup(tx, c.get('actor'), med, {
                 packages: positiveInt('packages', input.packages),
                 packageSize: positiveInt('packageSize', input.packageSize),
                 pricePerPackage: optionalMoney('pricePerPackage', input.pricePerPackage),
@@ -205,7 +236,7 @@ export function api(db: Db) {
         const input = await body(c);
         await db.transaction(async (tx) => {
             const med = await ownMedication(tx, owner, input.medicationId);
-            await recordRenew(tx, owner, med, {
+            await recordRenew(tx, c.get('actor'), med, {
                 tablets: tabletCount('tablets', input.tablets),
                 packageSize: positiveInt('packageSize', input.packageSize),
                 expiresOn: dateString('expiresOn', input.expiresOn),
@@ -230,9 +261,15 @@ export function api(db: Db) {
                 return { calculated: calculated / 100 };
             }
             const counted = tabletCount('tablets', input.tablets, { allowZero: true });
-            const { calculated, missing } = await recordCount(tx, owner, med, { tier, organizerId, tablets: counted, date });
+            const { calculated, missing } = await recordCount(
+                tx,
+                owner,
+                med,
+                { tier, organizerId, tablets: counted, date },
+                c.get('actor'),
+            );
             if (input.drop === true && missing !== 0) {
-                await recordDrop(tx, owner, med, { tier, organizerId, tablets: missing, date, note: 'Settles a count' });
+                await recordDrop(tx, c.get('actor'), med, { tier, organizerId, tablets: missing, date, note: 'Settles a count' });
             }
             return { calculated: calculated / 100, missing: missing / 100, dropped: input.drop === true && missing !== 0 };
         });

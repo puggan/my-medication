@@ -5,7 +5,14 @@
 export interface OverviewMedication {
     id: number;
     name: string;
+    /** What every amount of it is counted in. */
+    unit: 'tablet' | 'E' | 'piece';
     packageSize: number;
+    /** What opening one package puts in an open organizer, when less than a package. */
+    openSize: number | null;
+    /** The prescription's dosage text and where it is kept. */
+    usage: string | null;
+    storage: string | null;
     /** Per organizer id. */
     doses: Record<number, number>;
     tier1: Record<number, number>;
@@ -23,6 +30,8 @@ export type OverviewEvent =
           action: 'refill';
           organizerId: number;
           organizerName: string;
+          /** slots: filled by days, all its medications at once; open: one medication's package opened. */
+          kind: 'slots' | 'open';
           /** The last day the organizer still has tablets: refill it that evening at the latest. */
           actionDate: string;
           /** From when it can be refilled, a container being free. */
@@ -49,6 +58,7 @@ export type OverviewEvent =
 
 export interface Overview {
     today: string;
+    /** Whose medications these are; the one logged in may be someone they trust. */
     user: string;
     organizers: { id: number; name: string }[];
     medications: OverviewMedication[];

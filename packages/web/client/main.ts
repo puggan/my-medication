@@ -4,7 +4,40 @@ import type { Overview, OverviewEvent, OverviewMedication } from '../src/types.t
 const app = document.getElementById('app')!;
 const dialog = document.getElementById('dialog') as HTMLDialogElement;
 
-type Me = { state: 'anonymous' } | { state: 'pending'; username: string; pairingCode: string } | { state: 'approved'; username: string };
+type Me =
+    | { state: 'anonymous' }
+    | { state: 'pending'; username: string; pairingCode: string }
+    | { state: 'approved'; username: string; views: string[] };
+
+/** The one logged in, and whose views they may switch to: their own first, then those who trust them. */
+let loginUser: string | undefined;
+let views: string[] = [];
+/** Whose medications are shown, sent as X-Med-As; remembered per browser. */
+let view: string | undefined;
+
+function setView(name: string): void {
+    view = name;
+    try {
+        localStorage.setItem('med-view', name);
+    } catch {
+        // Private mode: the view resets to one's own next time
+    }
+}
+
+function savedView(): string | undefined {
+    try {
+        return localStorage.getItem('med-view') ?? undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+const UNIT_NAMES = { tablet: 'tablets', E: 'E', piece: 'pieces' } as const;
+
+/** 14 tablets, 450 E */
+function amount(med: OverviewMedication, n: number): string {
+    return `${fmt(n)} ${med.unit === 'tablet' && n === 1 ? 'tablet' : UNIT_NAMES[med.unit]}`;
+}
 
 class Unauthorized extends Error {}
 /** The request never reached the server. */
@@ -34,7 +67,10 @@ function h<K extends keyof HTMLElementTagNameMap>(
 async function request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
     const response = await fetch(path, {
         method,
-        headers: body === undefined ? {} : { 'content-type': 'application/json' },
+        headers: {
+            ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+            ...(view === undefined ? {} : { 'x-med-as': view }),
+        },
         body: body === undefined ? undefined : JSON.stringify(body),
         credentials: 'same-origin',
     }).catch(() => {
@@ -93,7 +129,9 @@ interface PendingAction {
     body: unknown;
     /** What it does, for the question whether to send it again. */
     label: string;
+    /** The one logged in when it was tried, and whose view it was for. */
     username: string;
+    as?: string;
     /** When it was first tried, as an ISO timestamp. */
     savedAt: string;
 }
@@ -145,12 +183,17 @@ function offerPending(username: string, today: string): void {
         closeDialog();
     });
     send.addEventListener('click', async () => {
+        // Sent from the view it was made in, if that view is still allowed
+        if (pending.as !== undefined && pending.as !== view && views.includes(pending.as)) {
+            setView(pending.as);
+            await renderOverview();
+        }
         if (await submit(status, [send, discard], pending)) closeDialog();
     });
     openDialog(
         'Unsent action',
         h('p', {}, 'This was not saved, as the session ended or the connection was lost:'),
-        h('p', {}, h('strong', {}, pending.label)),
+        h('p', {}, h('strong', {}, pending.label), pending.as && pending.as !== username ? ` (for ${pending.as})` : ''),
         h('p', { className: 'muted' }, `Tried ${savedDay} ${saved.toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit' })}.`),
         savedDay !== today &&
             h('p', { className: 'error' }, `Sent now, it is recorded as done today, ${today}, not ${savedDay}.`),
@@ -170,6 +213,10 @@ async function refresh(): Promise<void> {
         if (me.state === 'anonymous') renderLogin();
         else if (me.state === 'pending') renderPending(me.username, me.pairingCode);
         else {
+            loginUser = me.username;
+            views = me.views;
+            const remembered = savedView();
+            view = remembered !== undefined && views.includes(remembered) ? remembered : me.username;
             await renderOverview();
             offerPending(me.username, current!.today);
         }
@@ -290,6 +337,20 @@ async function logout(): Promise<void> {
 
 let current: Overview | undefined;
 
+/** Switch between one's own view and those of people who trust one. */
+function viewSwitch(shown: string): HTMLElement {
+    const select = h(
+        'select',
+        { 'aria-label': 'Whose medications' },
+        ...views.map((name) => h('option', { value: name, selected: name === shown }, name === loginUser ? `${name} (me)` : name)),
+    );
+    select.addEventListener('change', async () => {
+        setView(select.value);
+        await renderOverview();
+    });
+    return select;
+}
+
 async function renderOverview(): Promise<void> {
     current = await get<Overview>('/api/overview');
     const data = current;
@@ -301,7 +362,9 @@ async function renderOverview(): Promise<void> {
             h(
                 'div',
                 { className: 'choices' },
-                h('span', { className: 'muted' }, `${data.user} · ${data.today}`),
+                views.length > 1
+                    ? viewSwitch(data.user)
+                    : h('span', { className: 'muted' }, `${data.user} · ${data.today}`),
                 h('button', { onclick: feedDialog as EventListener }, 'Calendar feed'),
                 h('button', { onclick: logout as EventListener }, 'Log out'),
             ),
@@ -358,7 +421,12 @@ function stockTable(data: Overview): HTMLElement {
                     h(
                         'tr',
                         {},
-                        h('td', {}, h('button', { className: 'link', onclick: (() => medicationMenu(med)) as EventListener }, med.name)),
+                        h(
+                            'td',
+                            {},
+                            h('button', { className: 'link', onclick: (() => medicationMenu(med)) as EventListener }, med.name),
+                            med.unit === 'tablet' ? '' : h('span', { className: 'detail' }, ` (${UNIT_NAMES[med.unit]})`),
+                        ),
                         h('td', { className: 'num' }, perOrganizer(med, med.doses)),
                         h('td', { className: 'num' }, perOrganizer(med, med.tier1)),
                         h('td', { className: 'num' }, fmt(med.tier2)),
@@ -381,6 +449,13 @@ const medication = (id: number) => current!.medications.find((med) => med.id ===
 function describe(event: OverviewEvent): (Node | string)[] {
     switch (event.action) {
         case 'refill':
+            if (event.kind === 'open') {
+                const item = event.items[0]!;
+                return [
+                    `Open a new package of ${item.name}`,
+                    h('div', { className: 'detail' }, `${amount(medication(item.medicationId), item.tablets)} into the ${event.organizerName}`),
+                ];
+            }
             return [
                 `Refill the ${event.organizerName} organizer`,
                 h('div', { className: 'detail' }, event.items.map((item) => `${item.name} ${fmt(item.tablets)}`).join(', ')),
@@ -507,7 +582,8 @@ async function submit(
         path: action.path,
         body: action.body,
         label: action.label,
-        username: current!.user,
+        username: loginUser!,
+        as: current!.user,
         savedAt: action.savedAt ?? new Date().toISOString(),
     });
     try {
@@ -544,7 +620,28 @@ function weekdayDayMonth(date: string): string {
     return `${WEEKDAYS[new Date(`${date}T00:00:00Z`).getUTCDay()]} ${day}/${month}`;
 }
 
+/** Opening one package of a medication into an open organizer. */
+function openPackageDialog(event: Extract<OverviewEvent, { action: 'refill' }>): void {
+    const item = event.items[0]!;
+    const med = medication(item.medicationId);
+    const status = h('p', {});
+    const confirm = h('button', { className: 'primary' }, 'Confirm');
+    confirm.addEventListener('click', async () => {
+        const body = { organizerId: event.organizerId, medicationId: med.id };
+        const label = `Open a new package of ${med.name}`;
+        if (await submit(status, [confirm], { path: '/api/refill', body, label })) closeDialog();
+    });
+    openDialog(
+        `Open a new package of ${med.name}`,
+        h('p', {}, `Moves ${amount(med, item.tablets)} from the cupboard (tier 2) into the ${event.organizerName} (tier 1).`),
+        med.storage && h('p', { className: 'muted' }, `Stored: ${med.storage}`),
+        status,
+        h('div', { className: 'actions' }, cancelButton(), confirm),
+    );
+}
+
 function refillDialog(event: Extract<OverviewEvent, { action: 'refill' }>): void {
+    if (event.kind === 'open') return openPackageDialog(event);
     const status = h('p', {});
     const confirm = h('button', { className: 'primary' }, 'Confirm refill');
     const fill = event.fill;
@@ -586,7 +683,7 @@ function refillDialog(event: Extract<OverviewEvent, { action: 'refill' }>): void
         `Refill the ${event.organizerName} organizer`,
         select && h('label', { for: 'refill-days' }, 'Days to fill'),
         select,
-        h('p', {}, 'Moves these tablets from the cupboard (tier 2) into the organizer (tier 1):'),
+        h('p', {}, 'Moves these from the cupboard (tier 2) into the organizer (tier 1):'),
         list,
         filled,
         status,
@@ -611,7 +708,7 @@ function pickupDialog(med: OverviewMedication): void {
     });
     const total = h('p', { className: 'muted' });
     const update = () => {
-        total.textContent = `${Number(packages.value) * Number(size.value) || 0} tablets move from the pharmacy (tier 3) to the cupboard (tier 2).`;
+        total.textContent = `${amount(med, Number(packages.value) * Number(size.value) || 0)} move from the pharmacy (tier 3) to the cupboard (tier 2).`;
     };
     size.addEventListener('input', update);
     packages.addEventListener('input', update);
@@ -630,7 +727,7 @@ function pickupDialog(med: OverviewMedication): void {
     });
     openDialog(
         `Pick up ${med.name}`,
-        h('label', { for: 'pickup-size' }, 'Package size (tablets)'),
+        h('label', { for: 'pickup-size' }, `Package size (${UNIT_NAMES[med.unit]})`),
         size,
         h('label', { for: 'pickup-packages' }, 'Packages'),
         packages,
@@ -679,11 +776,11 @@ function renewDialog(med: OverviewMedication): void {
         `New prescription for ${med.name}`,
         h('label', { for: 'renew-expires' }, 'Expires'),
         expires,
-        h('label', { for: 'renew-size' }, 'Package size (tablets, becomes the default)'),
+        h('label', { for: 'renew-size' }, `Package size (${UNIT_NAMES[med.unit]}, becomes the default)`),
         size,
         h('label', { for: 'renew-packages' }, 'Packages'),
         packages,
-        h('label', { for: 'renew-tablets' }, 'Tablets'),
+        h('label', { for: 'renew-tablets' }, `Amount (${UNIT_NAMES[med.unit]})`),
         tablets,
         status,
         h('div', { className: 'actions' }, cancelButton(), confirm),
@@ -726,7 +823,7 @@ function countDialog(med: OverviewMedication): void {
                 preview: true,
             });
             expected = result.calculated;
-            calculated.textContent = `Calculated: ${fmt(expected)} tablets`;
+            calculated.textContent = `Calculated: ${amount(med, expected)}`;
         } catch (error) {
             calculated.textContent = (error as Error).message;
         }
@@ -766,7 +863,7 @@ function countDialog(med: OverviewMedication): void {
             ),
         ),
         calculated,
-        h('label', { for: 'count-tablets' }, 'Counted tablets'),
+        h('label', { for: 'count-tablets' }, `Counted (${UNIT_NAMES[med.unit]})`),
         counted,
         status,
         h('div', { className: 'actions' }, cancelButton(), save, saveDrop),
@@ -845,8 +942,11 @@ function medicationMenu(med: OverviewMedication): void {
         h(
             'p',
             { className: 'muted' },
-            `Cupboard ${fmt(med.tier2)}, pharmacy ${fmt(med.tier3)}, default package ${med.packageSize}.`,
+            `Cupboard ${amount(med, med.tier2)}, pharmacy ${amount(med, med.tier3)}, default package ${amount(med, med.packageSize)}` +
+                (med.openSize === null ? '.' : `, opened ${amount(med, med.openSize)} at a time.`),
         ),
+        med.usage && h('p', {}, med.usage),
+        med.storage && h('p', { className: 'muted' }, `Stored: ${med.storage}`),
         med.pickableFrom !== undefined &&
             med.pickableFrom > current!.today &&
             h('p', { className: 'muted' }, `The pharmacy hands out the next pickup from ${weekdayDayMonth(med.pickableFrom)} (2/3 rule).`),

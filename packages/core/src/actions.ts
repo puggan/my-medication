@@ -4,12 +4,15 @@ import { loadPlanInput } from './load.ts';
 import { stockAt } from './plan.ts';
 import { toDecimal, type Hundredths } from './tablets.ts';
 
-/** Writes shared by the CLI and the web; each takes an open transaction. */
+/**
+ * Writes shared by the CLI and the web; each takes an open transaction. by is the user recording
+ * it, who may act for the medication's owner (see trust).
+ */
 
 /** Refill organizers from the cupboard: tablets per organizer id. */
 export async function recordRefill(
     tx: Tx,
-    owner: User,
+    by: User,
     med: Medication,
     values: { amounts: Map<number, Hundredths>; date: string },
 ): Promise<void> {
@@ -22,7 +25,7 @@ export async function recordRefill(
             organizerId,
             tablets: toDecimal(tablets),
             date: values.date,
-            createdBy: owner.id,
+            createdBy: by.id,
         })),
     );
 }
@@ -33,7 +36,7 @@ export async function recordRefill(
  */
 export async function recordPickup(
     tx: Tx,
-    owner: User,
+    by: User,
     med: Medication,
     values: {
         packages: number;
@@ -57,10 +60,10 @@ export async function recordPickup(
         date: values.date,
         note: values.note,
         countsInStock: !values.beforeTracking,
-        createdBy: owner.id,
+        createdBy: by.id,
     }).$returningId()) as [{ id: number }];
     if (values.pricePerPackage !== undefined) {
-        await recordPrice(tx, owner, med, {
+        await recordPrice(tx, by, med, {
             packageSize: values.packageSize,
             pricePerPackage: values.pricePerPackage,
             product: values.product,
@@ -73,7 +76,7 @@ export async function recordPickup(
 /** What a package cost on date, in SEK; with transferId, at that pickup. */
 export async function recordPrice(
     tx: Tx,
-    owner: User,
+    by: User,
     med: Medication,
     values: { packageSize: number; pricePerPackage: string; product?: string; date: string; transferId?: number },
 ): Promise<void> {
@@ -86,7 +89,7 @@ export async function recordPrice(
         product: values.product?.trim() || undefined,
         packageSize: values.packageSize,
         pricePerPackage: values.pricePerPackage,
-        createdBy: owner.id,
+        createdBy: by.id,
     });
 }
 
@@ -96,7 +99,7 @@ export async function recordPrice(
  */
 export async function recordRenew(
     tx: Tx,
-    owner: User,
+    by: User,
     med: Medication,
     values: { tablets: Hundredths; date: string; expiresOn: string; packageSize?: number; note?: string },
 ): Promise<void> {
@@ -109,7 +112,7 @@ export async function recordRenew(
         date: values.date,
         expiresOn: values.expiresOn,
         note: values.note,
-        createdBy: owner.id,
+        createdBy: by.id,
     });
     if (values.packageSize !== undefined && values.packageSize !== med.packageSize) {
         if (!Number.isInteger(values.packageSize) || values.packageSize < 1) throw new Error('A package holds at least one tablet');
@@ -123,7 +126,7 @@ export async function recordRenew(
  */
 export async function recordDrop(
     tx: Tx,
-    owner: User,
+    by: User,
     med: Medication,
     values: { tier: 1 | 2 | 3; organizerId?: number; tablets: Hundredths; date: string; note?: string },
 ): Promise<void> {
@@ -137,7 +140,7 @@ export async function recordDrop(
         tablets: toDecimal(values.tablets),
         date: values.date,
         note: values.note,
-        createdBy: owner.id,
+        createdBy: by.id,
     });
 }
 
@@ -174,6 +177,7 @@ export async function recordCount(
     owner: User,
     med: Medication,
     values: { tier: 1 | 2 | 3; organizerId?: number; tablets: Hundredths; date: string },
+    by: User = owner,
 ): Promise<CountResult> {
     if ((values.tier === 1) !== (values.organizerId !== undefined)) throw new Error('Only tier 1 counts name an organizer');
     if (values.tablets < 0) throw new Error('A count is never negative');
@@ -184,7 +188,7 @@ export async function recordCount(
         organizerId: values.organizerId,
         countedOn: values.date,
         tablets: toDecimal(values.tablets),
-        createdBy: owner.id,
+        createdBy: by.id,
     });
     return { calculated, missing: calculated - values.tablets };
 }

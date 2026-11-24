@@ -54,6 +54,10 @@ export interface PlanMedication {
     packageSize: number;
     /** What opening one package puts in an open organizer, when less than a package (a pen of ten). */
     openSize: number | null;
+    /** For showing only: what amounts are counted in, the prescription's dosage, where it is kept. */
+    unit: 'tablet' | 'E' | 'piece';
+    usage: string | null;
+    storage: string | null;
     doses: PlanDose[];
     transfers: PlanTransfer[];
 }
