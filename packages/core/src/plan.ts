@@ -184,6 +184,22 @@ export function zeroDoseSince(medication: PlanMedication, date: string): string 
 }
 
 /**
+ * The earliest day a refill of an organizer can be recorded on, for one done but recorded later: the
+ * day of its last refill (for an open organizer, of that medication), or before any refill the first
+ * day tracked. Undefined when nothing is recorded yet.
+ */
+export function lastRefillDate(input: PlanInput, organizerId: number, medicationId?: number): string | undefined {
+    const transfers = input.medications
+        .filter((med) => medicationId === undefined || med.id === medicationId)
+        .filter((med) => med.doses.some((dose) => dose.organizerId === organizerId))
+        .flatMap((med) => med.transfers.filter((t) => t.countsInStock));
+    const latest = (dates: string[]) => dates.reduce<string | undefined>((max, d) => (max === undefined || d > max ? d : max), undefined);
+    const refills = transfers.filter((t) => t.kind === 'refill' && t.organizerId === organizerId).map((t) => t.date);
+    if (refills.length > 0) return latest(refills);
+    return transfers.map((t) => t.date).reduce<string | undefined>((min, d) => (min === undefined || d < min ? d : min), undefined);
+}
+
+/**
  * Tablets that top one organizer up to full at the end of date, from the recorded transfers: what a
  * refill done that day moves, early or on time. For an open organizer, one opened package.
  */

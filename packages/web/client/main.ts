@@ -202,6 +202,7 @@ function offerPending(username: string, today: string): void {
         h('p', {}, h('strong', {}, pending.label), pending.as && pending.as !== username ? ` (for ${pending.as})` : ''),
         h('p', { className: 'muted' }, `Tried ${savedDay} ${saved.toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit' })}.`),
         savedDay !== today &&
+            (pending.body as { date?: string } | null)?.date === undefined &&
             h('p', { className: 'error' }, `Sent now, it is recorded as done today, ${today}, not ${savedDay}.`),
         status,
         h('div', { className: 'actions' }, discard, send),
@@ -650,13 +651,19 @@ function openPackageDialog(event: Extract<OverviewEvent, { action: 'refill' }>):
     const med = medication(item.medicationId);
     const status = h('p', {});
     const confirm = h('button', { className: 'primary' }, 'Confirm');
+    const done = doneOnInput('open-date', event.refillFrom);
+    done.input.addEventListener('input', () => {
+        confirm.disabled = done.value() === undefined;
+    });
     confirm.addEventListener('click', async () => {
-        const body = { organizerId: event.organizerId, medicationId: med.id };
-        const label = `Open a new package of ${med.name}`;
+        const date = done.value()!;
+        const body = { organizerId: event.organizerId, medicationId: med.id, date };
+        const label = `Open a new package of ${med.name} on ${date}`;
         if (await submit(status, [confirm], { path: '/api/refill', body, label })) closeDialog();
     });
     openDialog(
         `Open a new package of ${med.name}`,
+        ...done.elements,
         h('p', {}, `Moves ${amount(med, item.tablets)} from the cupboard (tier 2) into the ${event.organizerName} (tier 1).`),
         med.storage && h('p', { className: 'muted' }, `Stored: ${med.storage}`),
         status,
@@ -668,44 +675,65 @@ function refillDialog(event: Extract<OverviewEvent, { action: 'refill' }>): void
     if (event.kind === 'open') return openPackageDialog(event);
     const status = h('p', {});
     const confirm = h('button', { className: 'primary' }, 'Confirm refill');
-    const fill = event.fill;
-    // Filled by days when it can be: a choice of 1 up to the days that fit, the amounts following it
-    const until = (days: number) => {
-        const date = new Date(`${fill!.filledUntil}T00:00:00Z`);
+    const done = doneOnInput('refill-date', event.refillFrom);
+    // Filled by days when it can be: a choice of 1 up to the days that fit that day, the amounts following it
+    const fillOn = () => {
+        const date = done.value();
+        return date === undefined ? undefined : event.fills?.[date];
+    };
+    const until = (filledUntil: string, days: number) => {
+        const date = new Date(`${filledUntil}T00:00:00Z`);
         date.setUTCDate(date.getUTCDate() + days);
         return date.toISOString().slice(0, 10);
     };
-    const select = fill
-        ? h(
-              'select',
-              { id: 'refill-days' },
-              ...Array.from({ length: fill.maxDays }, (_, i) =>
-                  h('option', { value: String(i + 1), selected: i + 1 === fill.maxDays }, `${plural(i + 1, 'day')}, until ${weekdayDayMonth(until(i + 1))}`),
-              ),
-          )
-        : undefined;
+    const select = h('select', { id: 'refill-days' });
+    const daysLabel = h('label', { for: 'refill-days' }, 'Days to fill');
     const list = h('ul', {});
     const filled = h('p', { className: 'muted' });
+    const days = () => (fillOn() && select.value !== '' ? Number(select.value) : undefined);
     const render = () => {
-        const days = select ? Number(select.value) : undefined;
+        const fill = fillOn();
+        const n = days();
         list.replaceChildren(
             ...event.items.map((item) =>
-                h('li', {}, `${item.name}: ${fmt(days === undefined ? item.tablets : (item.byDays?.[days - 1] ?? 0))}`),
+                h('li', {}, `${item.name}: ${fmt(fill && n !== undefined ? (fill.byDays[item.medicationId]?.[n - 1] ?? 0) : item.tablets)}`),
             ),
         );
-        filled.textContent = days === undefined ? '' : `Filled until ${weekdayDayMonth(until(days))} (${until(days)}).`;
+        filled.textContent = fill && n !== undefined ? `Filled until ${weekdayDayMonth(until(fill.filledUntil, n))} (${until(fill.filledUntil, n)}).` : '';
     };
-    select?.addEventListener('change', render);
-    render();
+    // The days that fit depend on the day it was done; the most that fit is chosen each time
+    const renderDays = () => {
+        const date = done.value();
+        const fill = fillOn();
+        select.replaceChildren(
+            ...(fill
+                ? Array.from({ length: fill.maxDays }, (_, i) =>
+                      h('option', { value: String(i + 1), selected: i + 1 === fill.maxDays }, `${plural(i + 1, 'day')}, until ${weekdayDayMonth(until(fill.filledUntil, i + 1))}`),
+                  )
+                : []),
+        );
+        select.hidden = daysLabel.hidden = !fill;
+        // Without days to choose it is filled up, which only today's amounts show
+        const usable = date !== undefined && (fill !== undefined || date === current!.today);
+        confirm.disabled = !usable;
+        status.className = 'muted';
+        status.textContent = date !== undefined && !usable ? `Nothing fits in the organizer on ${date}.` : '';
+        render();
+    };
+    select.addEventListener('change', render);
+    done.input.addEventListener('input', renderDays);
+    renderDays();
 
     confirm.addEventListener('click', async () => {
-        const body = { organizerId: event.organizerId, days: select ? Number(select.value) : undefined };
-        const label = `Refill the ${event.organizerName} organizer${body.days === undefined ? '' : `, ${plural(body.days, 'day')}`}`;
+        const date = done.value()!;
+        const body = { organizerId: event.organizerId, days: days(), date };
+        const label = `Refill the ${event.organizerName} organizer${body.days === undefined ? '' : `, ${plural(body.days, 'day')}`}, on ${date}`;
         if (await submit(status, [confirm], { path: '/api/refill', body, label })) closeDialog();
     });
     openDialog(
         `Refill the ${event.organizerName} organizer`,
-        select && h('label', { for: 'refill-days' }, 'Days to fill'),
+        ...done.elements,
+        daysLabel,
         select,
         h('p', {}, 'Moves these from the cupboard (tier 2) into the organizer (tier 1):'),
         list,
@@ -713,6 +741,25 @@ function refillDialog(event: Extract<OverviewEvent, { action: 'refill' }>): void
         status,
         h('div', { className: 'actions' }, cancelButton(), confirm),
     );
+}
+
+/**
+ * The day a refill was done, today by default: it can be recorded a few days late, back to the
+ * last refill. value() is undefined when the field holds no day in that range.
+ */
+function doneOnInput(id: string, from: string | undefined): { input: HTMLInputElement; elements: HTMLElement[]; value: () => string | undefined } {
+    const today = current!.today;
+    const min = from !== undefined && from < today ? from : today;
+    const input = h('input', { id, type: 'date', min, max: today, value: today });
+    const weekday = h('span', { className: 'muted' });
+    const value = () => (/^\d{4}-\d{2}-\d{2}$/.test(input.value) && input.value >= min && input.value <= today ? input.value : undefined);
+    const update = () => {
+        const date = value();
+        weekday.textContent = date === undefined ? ` Choose a day from ${min} to ${today}.` : ` ${weekdayDayMonth(date)}`;
+    };
+    input.addEventListener('input', update);
+    update();
+    return { input, elements: [h('label', { for: id }, 'Done on'), h('div', {}, input, weekday)], value };
 }
 
 function numberInput(id: string, value: string, attrs: Record<string, string> = {}): HTMLInputElement {

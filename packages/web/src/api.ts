@@ -2,6 +2,7 @@ import { and, asc, eq } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import {
     calculatedStock,
+    lastRefillDate,
     loadPlanInput,
     plan,
     recordCount,
@@ -188,12 +189,18 @@ export function api(db: Db) {
         requireWrite(c);
         const owner = c.get('user');
         const input = await body(c);
-        const date = today();
+        // Done on an earlier day, from the last refill on, when it is recorded late
+        const date = input.date === undefined ? today() : dateString('date', input.date);
+        if (date > today()) throw new InputError('A refill can not be recorded ahead');
         const count = await db.transaction(async (tx) => {
             const box = await ownOrganizer(tx, owner, input.organizerId);
             // An open organizer is refilled one medication at a time: opening one of its packages
             const only = box.kind === 'open' ? (await ownMedication(tx, owner, input.medicationId)).id : undefined;
             const planInput = await loadPlanInput(tx, owner, date);
+            const last = lastRefillDate(planInput, box.id, only);
+            if (last !== undefined && date < last) {
+                throw new InputError(`The ${box.name} organizer was last refilled ${last}, the refill can not be earlier`);
+            }
             const due = plan(planInput).events.filter(
                 (event) =>
                     event.action === 'refill' &&

@@ -36,11 +36,16 @@ export type OverviewEvent =
           actionDate: string;
           /** From when it can be refilled, a container being free. */
           availableFrom: string;
-          /** Once it can be refilled: refilling n days fills it until filledUntil + n, n up to maxDays. */
-          fill?: { filledUntil: string; maxDays: number };
+          /** Once it can be refilled: the earliest day a refill can be recorded on, up to today. */
+          refillFrom?: string;
+          /**
+           * Per day from refillFrom to today, for a refill done that day: refilling n days fills it until
+           * filledUntil + n, n up to maxDays, and byDays[medicationId][n - 1] is the amount for n days.
+           */
+          fills?: Record<string, { filledUntil: string; maxDays: number; byDays: Record<number, number[]> }>;
           runsOut: string;
-          /** tablets is a full refill; with fill, byDays[n - 1] is the amount for n days. */
-          items: { medicationId: number; name: string; tablets: number; byDays?: number[] }[];
+          /** A full refill today. */
+          items: { medicationId: number; name: string; tablets: number }[];
       }
     | {
           action: 'pickup' | 'pickup-before-expiry' | 'contact-doctor';
